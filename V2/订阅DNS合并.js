@@ -1,7 +1,9 @@
 /**
- * Sub-Store 文件前置脚本：从原始订阅恢复各家节点的专属 DNS。
+ * Sub-Store 文件前置脚本：从原始订阅恢复各家节点的专属 DNS 与节点相关 hosts 映射。
  * 文件来源继续选择单条订阅或组合订阅，本脚本放在「自用覆写v3」之前。
- * 只补充精确节点域名的 proxy-server-nameserver-policy，不重新执行节点脚本。
+ * - 节点域名通过原订阅 hosts 映射到另一域名时，直接改写对应节点的 server 为最终目标域名，并把专属 DNS 绑定到目标域名。
+ * - 节点域名或专属 DNS 域名通过原订阅 hosts 映射到 IP 时，将对应条目合并到输出 hosts。
+ * - 只补充精确节点域名的 proxy-server-nameserver-policy，不重新执行节点脚本。
  * 依赖 Sub-Store 的 $file、$substore.read 和 produceArtifact({ includeRaw: true })。
  */
 const DNS_MERGE_SETTINGS = {
@@ -34,6 +36,11 @@ const DNS_MERGE_PUBLIC_REGEX = new RegExp(DNS_MERGE_PUBLIC_MARKERS.map((marker) 
   return escaped;
 }).join("|"), "i");
 
+const DNS_MERGE_SNI_TYPES = new Set(["trojan", "hysteria", "hysteria2", "tuic", "anytls", "mieru"]);
+const DNS_MERGE_SERVERNAME_TLS_TYPES = new Set(["vmess", "vless"]);
+const DNS_MERGE_OPT_TLS_SNI_TYPES = new Set(["http", "socks5"]);
+const DNS_MERGE_MAX_HOST_HOPS = 8;
+
 async function main(config) {
   if (!dnsMergeIsObject(config) || !Array.isArray(config.proxies)) {
     throw new Error("DNS合并：请在已有节点的 mihomo 配置文件中使用。");
@@ -43,6 +50,9 @@ async function main(config) {
   const finalDomains = dnsMergeDomains(config.proxies);
   const tracedDomains = new Set();
   const assignments = new Map();
+  const hostRewrites = new Map();
+  const hostDecisions = new Map();
+  const hostIps = new Map();
 
   for (const name of source.names) {
     let artifact;
@@ -65,7 +75,7 @@ async function main(config) {
     for (let index = 0; index < artifact.raw.length; index += 1) {
       const raw = artifact.raw[index].replace(/^\uFEFF/, "");
       // URI/base64 节点订阅没有 YAML DNS；不把它们当成损坏的 Clash 配置。
-      if (!/(?:^|\n)(?:dns|proxies|proxy-providers)\s*:/.test(raw) && !raw.trim().startsWith("{")) continue;
+      if (!/(?:^|\n)(?:dns|hosts|proxies|proxy-providers)\s*:/.test(raw) && !raw.trim().startsWith("{")) continue;
       let original;
       try {
         original = ProxyUtils.yaml.safeLoad(raw);
@@ -75,16 +85,55 @@ async function main(config) {
       if (!dnsMergeIsObject(original)) continue;
       const domains = dnsMergeDomains(original.proxies);
       const dns = dnsMergeIsObject(original.dns) ? original.dns : {};
+      const hosts = dns["use-hosts"] === false || !dnsMergeIsObject(original.hosts) ? {} : original.hosts;
       for (const domain of domains) {
-        if (!finalDomains.has(domain)) continue;
-        tracedDomains.add(domain);
-        const resolvers = dnsMergeResolvers(dns, domain);
-        if (resolvers.length === 0) continue;
-        const previous = assignments.get(domain);
-        if (previous && dnsMergeKey(previous.resolvers) !== dnsMergeKey(resolvers)) {
-          throw new Error("DNS合并：节点域名 " + domain + " 在「" + previous.name + "」与「" + name + "」中对应不同 DNS，无法按域名区分。");
+        const resolvedHost = dnsMergeResolveHost(hosts, domain, name);
+        const targetDomain = resolvedHost.targetDomain;
+        const inFinalOriginal = finalDomains.has(domain);
+        const inFinalTarget = targetDomain !== domain && finalDomains.has(targetDomain);
+        if (!inFinalOriginal && !inFinalTarget) continue;
+
+        let effectiveDomain = domain;
+        if (inFinalOriginal) {
+          tracedDomains.add(domain);
+          const decisionKey = resolvedHost.ips
+            ? "ips:" + dnsMergeKey(resolvedHost.ips)
+            : targetDomain !== domain
+              ? "domain:" + targetDomain
+              : "none";
+          const prevDecision = hostDecisions.get(domain);
+          if (prevDecision && prevDecision.key !== decisionKey) {
+            throw new Error("DNS合并：节点域名 " + domain + " 在「" + prevDecision.name + "」与「" + name + "」中对应不同 hosts 映射，无法按域名区分。");
+          }
+          hostDecisions.set(domain, { name: name, key: decisionKey });
+          if (resolvedHost.ips) {
+            dnsMergeRecordHostIp(hostIps, domain, resolvedHost.ips, name, "节点域名");
+          } else if (targetDomain !== domain) {
+            hostRewrites.set(domain, { name: name, target: targetDomain });
+            effectiveDomain = targetDomain;
+          }
+        } else {
+          // 前置节点脚本已自行按 hosts 将 server 改为目标域名时，仍可自动溯源专属 DNS。
+          tracedDomains.add(targetDomain);
+          effectiveDomain = targetDomain;
         }
-        assignments.set(domain, { name: name, resolvers: resolvers });
+
+        const resolvers = dnsMergeResolversForChain(dns, resolvedHost.chain);
+        if (resolvers.length === 0) continue;
+        const previous = assignments.get(effectiveDomain);
+        if (previous && dnsMergeKey(previous.resolvers) !== dnsMergeKey(resolvers)) {
+          throw new Error("DNS合并：节点域名 " + effectiveDomain + " 在「" + previous.name + "」与「" + name + "」中对应不同 DNS，无法按域名区分。");
+        }
+        assignments.set(effectiveDomain, { name: name, resolvers: resolvers });
+
+        // 专属 DNS 服务器本身为域名且原订阅 hosts 为其配置了静态 IP 时，一并保留给内核引导解析。
+        for (const resolver of resolvers) {
+          const resolverHost = dnsMergeResolverHost(resolver);
+          if (!resolverHost) continue;
+          const resolvedDnsHost = dnsMergeResolveHost(hosts, resolverHost, name);
+          if (!resolvedDnsHost.ips) continue;
+          dnsMergeRecordHostIp(hostIps, resolverHost, resolvedDnsHost.ips, name, "DNS 域名");
+        }
       }
     }
   }
@@ -101,15 +150,26 @@ async function main(config) {
     }
     policy[domain] = assignment.resolvers;
   }
+
+  const nextHosts = dnsMergeBuildHosts(config.hosts, hostIps);
+  const rewritten = dnsMergeRewriteProxies(config.proxies, hostRewrites);
   const untraced = Array.from(finalDomains).filter((domain) => !tracedDomains.has(domain)).length;
   if (untraced > 0) {
     $substore.info("DNS合并：有 " + untraced + " 个最终节点域名未在原 YAML 中找到，未推断其专属 DNS；请检查节点脚本是否改写了 server。");
   }
-  $substore.info("DNS合并：已检查 " + source.names.length + " 条订阅，为 " + assignments.size + " 个节点域名恢复 DNS 策略。");
-  if (assignments.size === 0) return config;
-  return Object.assign({}, config, {
-    dns: Object.assign({}, currentDns, { "proxy-server-nameserver-policy": policy }),
-  });
+  $substore.info(
+    "DNS合并：已检查 " + source.names.length + " 条订阅，为 " + assignments.size + " 个节点域名恢复 DNS 策略" +
+    (rewritten.count > 0 ? "，按 hosts 改写 " + hostRewrites.size + " 个节点域名（" + rewritten.count + " 个节点）" : "") +
+    (hostIps.size > 0 ? "，合并 " + hostIps.size + " 条 hosts IP 映射" : "") + "。"
+  );
+  if (assignments.size === 0 && rewritten.count === 0 && hostIps.size === 0) return config;
+  const next = Object.assign({}, config);
+  if (rewritten.count > 0) next.proxies = rewritten.proxies;
+  if (assignments.size > 0) {
+    next.dns = Object.assign({}, currentDns, { "proxy-server-nameserver-policy": policy });
+  }
+  if (hostIps.size > 0) next.hosts = nextHosts;
+  return next;
 }
 
 function dnsMergeSources(file) {
@@ -143,34 +203,190 @@ function dnsMergeDomains(proxies) {
   const domains = new Set();
   for (const proxy of Array.isArray(proxies) ? proxies : []) {
     if (!proxy || typeof proxy.server !== "string") continue;
-    const domain = proxy.server.trim().replace(/\.$/, "").toLowerCase();
-    if (domain && !domain.includes(":") && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(domain)) domains.add(domain);
+    const domain = dnsMergeNormalizeDomain(proxy.server);
+    if (domain && !dnsMergeIsIp(domain)) domains.add(domain);
   }
   return domains;
 }
 
-function dnsMergeResolvers(dns, domain) {
-  // 节点专用策略优先于普通策略；同一策略表里优先选择更具体的域名。
+function dnsMergeResolversForChain(dns, chain) {
+  // 节点专用策略优先于普通策略；沿 hosts 映射链优先查最终目标域名，再回退到原域名。
+  const ordered = chain.slice().reverse();
   for (const key of ["proxy-server-nameserver-policy", "nameserver-policy"]) {
-    let selected = [];
-    let selectedScore = -1;
-    let ambiguous = false;
-    for (const [pattern, value] of Object.entries(dnsMergeIsObject(dns[key]) ? dns[key] : {})) {
-      const score = dnsMergeMatchScore(pattern, domain);
-      const resolvers = dnsMergeNormalize(value);
-      if (score < 0 || resolvers.length === 0) continue;
-      if (score > selectedScore) {
-        selected = resolvers;
-        selectedScore = score;
-        ambiguous = false;
-      } else if (score === selectedScore && dnsMergeKey(selected) !== dnsMergeKey(resolvers)) {
-        ambiguous = true;
-      }
+    for (const domain of ordered) {
+      const selected = dnsMergePolicyResolvers(dns[key], domain);
+      if (selected.length > 0) return selected;
     }
-    if (ambiguous) throw new Error("DNS合并：节点域名 " + domain + " 匹配到优先级相同、DNS 不同的策略，请先明确原订阅规则。");
-    if (selected.length > 0) return selected;
   }
   return dnsMergePrivateResolvers(dns);
+}
+
+function dnsMergePolicyResolvers(policyTable, domain) {
+  let selected = [];
+  let selectedScore = -1;
+  let ambiguous = false;
+  for (const [pattern, value] of Object.entries(dnsMergeIsObject(policyTable) ? policyTable : {})) {
+    const score = dnsMergeMatchScore(pattern, domain);
+    const resolvers = dnsMergeNormalize(value);
+    if (score < 0 || resolvers.length === 0) continue;
+    if (score > selectedScore) {
+      selected = resolvers;
+      selectedScore = score;
+      ambiguous = false;
+    } else if (score === selectedScore && dnsMergeKey(selected) !== dnsMergeKey(resolvers)) {
+      ambiguous = true;
+    }
+  }
+  if (ambiguous) throw new Error("DNS合并：节点域名 " + domain + " 匹配到优先级相同、DNS 不同的策略，请先明确原订阅规则。");
+  return selected;
+}
+
+function dnsMergeResolveHost(hosts, domain, subName) {
+  const chain = [domain];
+  const visited = new Set([domain]);
+  let current = domain;
+  for (let hop = 0; hop < DNS_MERGE_MAX_HOST_HOPS; hop += 1) {
+    const entry = dnsMergeLookupHost(hosts, current, subName);
+    if (!entry) return { targetDomain: current, ips: null, chain: chain };
+    if (entry.kind === "ips") return { targetDomain: current, ips: entry.ips, chain: chain };
+    if (visited.has(entry.domain)) {
+      throw new Error("DNS合并：订阅「" + subName + "」的 hosts 存在循环映射：" + chain.concat(entry.domain).join(" -> "));
+    }
+    visited.add(entry.domain);
+    chain.push(entry.domain);
+    current = entry.domain;
+  }
+  if (dnsMergeLookupHost(hosts, current, subName)) {
+    throw new Error("DNS合并：订阅「" + subName + "」的 hosts 映射超过最大跳数：" + domain);
+  }
+  return { targetDomain: current, ips: null, chain: chain };
+}
+
+function dnsMergeLookupHost(hosts, domain, subName) {
+  let selected = null;
+  let selectedKey = "";
+  let selectedScore = -1;
+  let ambiguous = false;
+  for (const [pattern, value] of Object.entries(dnsMergeIsObject(hosts) ? hosts : {})) {
+    const score = dnsMergeMatchScore(pattern, domain);
+    const parsed = dnsMergeParseHostValue(value);
+    if (score < 0 || !parsed) continue;
+    const valueKey = parsed.kind === "ips" ? "ips:" + dnsMergeKey(parsed.ips) : "domain:" + parsed.domain;
+    if (score > selectedScore) {
+      selected = parsed;
+      selectedKey = valueKey;
+      selectedScore = score;
+      ambiguous = false;
+    } else if (score === selectedScore && selectedKey !== valueKey) {
+      ambiguous = true;
+    }
+  }
+  if (ambiguous) {
+    throw new Error("DNS合并：订阅「" + subName + "」的 hosts 中域名 " + domain + " 匹配到优先级相同、目标不同的映射。");
+  }
+  return selected;
+}
+
+function dnsMergeParseHostValue(value) {
+  const items = (Array.isArray(value) ? value : [value])
+    .filter((item) => typeof item === "string")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (items.length === 0) return null;
+  if (items.every(dnsMergeIsIp)) {
+    return { kind: "ips", ips: Array.from(new Set(items)) };
+  }
+  if (items.length === 1) {
+    const domain = dnsMergeNormalizeDomain(items[0]);
+    if (domain && !dnsMergeIsIp(domain) && domain.includes(".")) {
+      return { kind: "domain", domain: domain };
+    }
+  }
+  return null;
+}
+
+function dnsMergeRewriteProxies(proxies, hostRewrites) {
+  if (hostRewrites.size === 0) return { proxies: proxies, count: 0 };
+  let count = 0;
+  const next = proxies.map((proxy) => {
+    if (!proxy || typeof proxy.server !== "string") return proxy;
+    const normalized = dnsMergeNormalizeDomain(proxy.server);
+    const rewrite = hostRewrites.get(normalized);
+    if (!rewrite) return proxy;
+    count += 1;
+    const originalServer = proxy.server.trim().replace(/\.$/, "");
+    const copy = Object.assign({}, proxy, { server: rewrite.target });
+    const type = typeof proxy.type === "string" ? proxy.type.toLowerCase() : "";
+    const hasSni = Boolean(proxy.sni || proxy.servername);
+    if (!hasSni && originalServer) {
+      if (DNS_MERGE_SNI_TYPES.has(type)) {
+        copy.sni = originalServer;
+      } else if (DNS_MERGE_SERVERNAME_TLS_TYPES.has(type) && proxy.tls === true) {
+        copy.servername = originalServer;
+      } else if (DNS_MERGE_OPT_TLS_SNI_TYPES.has(type) && proxy.tls === true) {
+        copy.sni = originalServer;
+      }
+    }
+    return copy;
+  });
+  return { proxies: next, count: count };
+}
+
+function dnsMergeRecordHostIp(hostIps, domain, ips, subName, label) {
+  const prev = hostIps.get(domain);
+  if (prev && dnsMergeKey(prev.ips) !== dnsMergeKey(ips)) {
+    throw new Error("DNS合并：" + label + " " + domain + " 在「" + prev.name + "」与「" + subName + "」中对应不同 hosts 映射，无法按域名区分。");
+  }
+  hostIps.set(domain, { name: subName, ips: ips });
+}
+
+function dnsMergeBuildHosts(currentHosts, hostIps) {
+  const result = Object.assign({}, dnsMergeIsObject(currentHosts) ? currentHosts : {});
+  if (hostIps.size === 0) return result;
+  const existingKeys = new Map();
+  for (const key of Object.keys(result)) {
+    existingKeys.set(dnsMergeNormalizeDomain(key), key);
+  }
+  for (const [domain, entry] of hostIps) {
+    const existingKey = existingKeys.get(domain);
+    if (existingKey !== undefined) {
+      const parsed = dnsMergeParseHostValue(result[existingKey]);
+      if (!parsed || parsed.kind !== "ips" || dnsMergeKey(parsed.ips) !== dnsMergeKey(entry.ips)) {
+        throw new Error("DNS合并：域名 " + domain + " 与文件已有 hosts 映射冲突，未覆盖原配置。");
+      }
+      continue;
+    }
+    result[domain] = entry.ips.length === 1 ? entry.ips[0] : entry.ips.slice();
+  }
+  return result;
+}
+
+function dnsMergeResolverHost(resolver) {
+  const withoutTag = String(resolver || "").split("#")[0].trim();
+  if (!withoutTag) return "";
+  const schemeIndex = withoutTag.indexOf("://");
+  let authority = schemeIndex >= 0 ? withoutTag.slice(schemeIndex + 3) : withoutTag;
+  authority = authority.split(/[/?]/)[0].trim();
+  if (!authority || authority.startsWith("[")) return "";
+  const colonIndex = authority.lastIndexOf(":");
+  const host = colonIndex > 0 && /^\d+$/.test(authority.slice(colonIndex + 1))
+    ? authority.slice(0, colonIndex)
+    : authority;
+  const normalized = dnsMergeNormalizeDomain(host);
+  if (!normalized || dnsMergeIsIp(normalized) || !normalized.includes(".")) return "";
+  return normalized;
+}
+
+function dnsMergeNormalizeDomain(value) {
+  return String(value || "").trim().replace(/\.$/, "").toLowerCase();
+}
+
+function dnsMergeIsIp(value) {
+  const text = String(value || "").trim();
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(text)) {
+    return text.split(".").every((part) => Number(part) <= 255);
+  }
+  return text.includes(":") && /^[0-9a-f:.]+$/i.test(text);
 }
 
 function dnsMergePrivateResolvers(dns) {
@@ -186,7 +402,7 @@ function dnsMergePrivateResolvers(dns) {
 
 function dnsMergeMatchScore(pattern, domain) {
   let best = -1;
-  for (const part of pattern.toLowerCase().split(",").map((item) => item.trim())) {
+  for (const part of pattern.toLowerCase().split(",").map((item) => item.trim().replace(/\.$/, ""))) {
     let matched;
     let priority = 0;
     if (part.startsWith("+.")) {

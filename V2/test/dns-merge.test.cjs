@@ -172,3 +172,147 @@ test("没有来源时明确提示，支持手动指定单条订阅名称", async
   const output = await createRuntime({ file: {}, originals: { A: [original] }, settings: ["A"] }).run(input);
   assert.ok(output.dns["proxy-server-nameserver-policy"]["hk.a.example"]);
 });
+
+test("原订阅 hosts 域名别名 + 回环专属 DNS：改写 server、保护 SNI 并绑定目标域 DNS 给 v3 折叠", async () => {
+  const proxies = [
+    { name: "香港 01", type: "anytls", server: "hk.alias.example", port: 443, sni: "keep.sni.example" },
+    { name: "日本 01", type: "trojan", server: "jp.alias.example", port: 443 },
+    { name: "新加坡 01", type: "vless", server: "hk.alias.example", port: 443, tls: true },
+    { name: "美国 01", type: "ss", server: "jp.alias.example", port: 443 },
+    node("其他机场-香港", "hk.other.example"),
+  ];
+  const originals = {
+    AliasSub: [{
+      dns: {
+        listen: "0.0.0.0:7874",
+        "use-hosts": true,
+        nameserver: [privateDns("alias1"), privateDns("alias2")],
+        "proxy-server-nameserver": ["udp://127.0.0.1:7874"],
+      },
+      hosts: {
+        "hk.alias.example": "edge1.real.example",
+        "jp.alias.example": "edge2.real.example",
+        "unrelated.example": "192.0.2.99",
+      },
+      proxies: proxies.slice(0, 4),
+    }],
+    OtherSub: [{
+      dns: { "proxy-server-nameserver": [privateDns("other")] },
+      proxies: [proxies[4]],
+    }],
+  };
+  const input = { proxies: proxies };
+  const snapshot = clone(input);
+  const runtime = createRuntime({ originals: originals, settings: ["AliasSub", "OtherSub"] });
+  const merged = await runtime.run(input);
+  assert.deepEqual(input, snapshot, "不修改原输入对象");
+  assert.equal(merged.proxies[0].server, "edge1.real.example");
+  assert.equal(merged.proxies[0].sni, "keep.sni.example", "已有 sni 不覆盖");
+  assert.equal(merged.proxies[1].server, "edge2.real.example");
+  assert.equal(merged.proxies[1].sni, "jp.alias.example", "缺少 sni 的 trojan 自动保留原 server");
+  assert.equal(merged.proxies[2].server, "edge1.real.example");
+  assert.equal(merged.proxies[2].servername, "hk.alias.example", "缺少 servername 的 TLS vless 自动保留原 server");
+  assert.equal(merged.proxies[3].server, "edge2.real.example");
+  assert.equal(merged.proxies[3].sni, undefined, "ss 不多余添加 sni");
+  assert.equal(merged.proxies[4].server, "hk.other.example");
+  assert.equal(merged.hosts, undefined, "无关 hosts 与已改写的域名别名不写入输出 hosts");
+
+  const output = runV3(merged);
+  const policy = output.dns["proxy-server-nameserver-policy"];
+  assert.deepEqual(clone(policy["+.real.example"]), [privateDns("alias1"), privateDns("alias2")]);
+  assert.deepEqual(clone(policy["hk.other.example"]), [privateDns("other")]);
+  assert.equal(policy["hk.alias.example"], undefined);
+});
+
+test("仅 hosts 域名别名（无专属 DNS）、多跳链式映射、目标域策略优先与 use-hosts:false 忽略", async () => {
+  const proxies = [
+    { name: "花云样式", type: "ss", server: "entry.pub.example", port: 443 },
+    { name: "多跳样式", type: "ss", server: "hop1.chain.example", port: 443 },
+    { name: "禁用hosts", type: "ss", server: "disabled.nohost.example", port: 443 },
+  ];
+  const originals = {
+    Pub: [{
+      dns: { nameserver: ["223.5.5.5"], "proxy-server-nameserver": ["udp://127.0.0.1:7874"] },
+      hosts: { "entry.pub.example": "real.pub.example" },
+      proxies: [proxies[0]],
+    }],
+    Chain: [{
+      dns: { "nameserver-policy": { "+.final.example": privateDns("final"), "+.chain.example": privateDns("origin") } },
+      hosts: { "hop1.chain.example": "hop2.mid.example", "hop2.mid.example": "edge.final.example" },
+      proxies: [proxies[1]],
+    }],
+    Disabled: [{
+      dns: { "use-hosts": false, "proxy-server-nameserver": [privateDns("disabled")] },
+      hosts: { "disabled.nohost.example": "ignored.example" },
+      proxies: [proxies[2]],
+    }],
+  };
+  const merged = await createRuntime({ originals: originals, settings: ["Pub", "Chain", "Disabled"] }).run({ proxies: proxies });
+  assert.equal(merged.proxies[0].server, "real.pub.example");
+  assert.equal(merged.proxies[1].server, "edge.final.example");
+  assert.equal(merged.proxies[2].server, "disabled.nohost.example");
+  assert.deepEqual(clone(merged.dns["proxy-server-nameserver-policy"]["edge.final.example"]), [privateDns("final")]);
+  assert.deepEqual(clone(merged.dns["proxy-server-nameserver-policy"]["disabled.nohost.example"]), [privateDns("disabled")]);
+  assert.equal(merged.dns["proxy-server-nameserver-policy"]["real.pub.example"], undefined);
+});
+
+test("节点与专属 DNS 的 IP hosts 合并到输出并被 v3 保留，无关 hosts 丢弃，冲突报错", async () => {
+  const proxies = [node("静态IP节点", "iphost.a.example"), node("普通节点", "normal.a.example")];
+  const original = {
+    proxies: proxies,
+    dns: { "proxy-server-nameserver": ["https://custom-dns.a.example/dns-query"] },
+    hosts: {
+      "iphost.a.example": ["198.51.100.1", "198.51.100.2"],
+      "custom-dns.a.example": "198.51.100.53",
+      "time.unrelated.example": "198.51.100.99",
+    },
+  };
+  const runtime = createRuntime({ originals: { A: [original] } });
+  const merged = await runtime.run({ proxies: proxies });
+  assert.strictEqual(merged.proxies, proxies, "IP hosts 不改写 proxy.server，保持原数组引用");
+  assert.deepEqual(clone(merged.hosts), {
+    "iphost.a.example": ["198.51.100.1", "198.51.100.2"],
+    "custom-dns.a.example": "198.51.100.53",
+  });
+  const output = runV3(merged);
+  assert.deepEqual(clone(output.hosts["iphost.a.example"]), ["198.51.100.1", "198.51.100.2"]);
+  assert.equal(output.hosts["custom-dns.a.example"], "198.51.100.53");
+  assert.equal(output.hosts["time.unrelated.example"], undefined);
+
+  await assert.rejects(
+    runtime.run({ proxies: proxies, hosts: { "iphost.a.example": "203.0.113.1" } }),
+    /已有 hosts 映射冲突/
+  );
+});
+
+test("前置节点脚本已按原订阅 hosts 改写 server 为目标域名时，仍可溯源专属 DNS", async () => {
+  const original = {
+    proxies: [node("raw", "hk.alias.example")],
+    dns: { nameserver: [privateDns("alias")] },
+    hosts: { "hk.alias.example": "edge.real.example" },
+  };
+  const runtime = createRuntime({ originals: { A: [original] } });
+  const merged = await runtime.run({ proxies: [node("pre-rewritten", "edge.real.example")] });
+  assert.deepEqual(clone(merged.dns["proxy-server-nameserver-policy"]["edge.real.example"]), [privateDns("alias")]);
+  assert.ok(!runtime.messages.some((message) => message.includes("未在原 YAML 中找到")));
+});
+
+test("hosts 循环映射与跨订阅 hosts 冲突均明确报错且不改动输入", async () => {
+  const proxies = [node("loop", "a.loop.example")];
+  const loopRuntime = createRuntime({
+    originals: { A: [{ proxies: proxies, hosts: { "a.loop.example": "b.loop.example", "b.loop.example": "a.loop.example" } }] },
+  });
+  await assert.rejects(loopRuntime.run({ proxies: proxies }), /循环映射/);
+
+  const shared = [node("shared", "shared.example")];
+  const conflictRuntime = createRuntime({
+    originals: {
+      A: [{ proxies: shared, hosts: { "shared.example": "target-a.example" } }],
+      B: [{ proxies: shared, hosts: { "shared.example": "target-b.example" } }],
+    },
+    settings: ["A", "B"],
+  });
+  const input = { proxies: shared };
+  await assert.rejects(conflictRuntime.run(input), /不同 hosts 映射/);
+  assert.deepEqual(input, { proxies: shared });
+});
