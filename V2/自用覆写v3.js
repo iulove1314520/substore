@@ -87,6 +87,7 @@ const ROOTS = {
   emby666: "https://fastly.jsdelivr.net/gh/666OS/rules@release/mihomo/domain/",
   emos: "https://fastly.jsdelivr.net/gh/binaryu/emos-proxy-rule@main/rules/",
   adblock: "https://fastly.jsdelivr.net/gh/217heidai/adblockfilters@main/rules/",
+  micatRule: "https://fastly.jsdelivr.net/gh/MiCat-S/Rule@main/rules/surge/",
 };
 
 // ---------------------------------------------------------------------------
@@ -289,7 +290,7 @@ function aiSupportedRegions(service) {
 // 规则来源 rules（生成的规则集名为 <组名>_Domain / <组名>_IP / <组名>_Custom / <组名>_<key>）：
 //   domain: "file" | ["file", root] | {file, root, key, stage}   域名 MRS，默认 MetaCubeX geosite
 //   ip:     同上                                                 IP MRS，默认 MetaCubeX geoip，规则带 no-resolve
-//   list:   "file" | {file, stage}                               个人 classical 文本，默认 ROOTS.personal
+//   list:   "file" | {file, root, key, stage}                    个人/外部 classical 文本，默认 ROOTS.personal
 //   more:   [{kind, file, root, key, stage}]                     额外来源，key 必填
 //   extra:  ["DOMAIN-SUFFIX,xxx", ...]                            不带出口的零散规则，出口为本组
 //   stage 取值 prefix / block / extra / domain / ip，决定规则位置，默认按类型：domain、list → domain，ip → ip。
@@ -313,6 +314,9 @@ const SERVICE_SPECS = [
   // xai 列表含 grok.com、grok.x.com、grokipedia.com、x.ai。
   { name: "Grok", head: AI_HEAD, auto: false, countries: AI_COUNTRIES, nodes: "ai", locked: true, defaultSelected: "US", rules: { domain: "xai" } },
   { name: "Perplexity", nodes: "all", rules: { domain: "perplexity" } },
+  // T3 Code：独立管理 T3 Code / T3 Connect / 登录 / 推送与遥测域名，默认走代理放行，可随时切 DIRECT 或 REJECT。
+  { name: "T3Code", direct: true, head: ["REJECT"], defaultSelected: AUTO_GROUP_NAME,
+    rules: { list: { file: "T3Code.list", root: ROOTS.micatRule } } },
 
   // 影视：EMBY / YouTube 默认走低倍率，没有低倍率节点时自动退到下一项。
   { name: "EMBY", direct: true, nodes: "all", lowRate: true, defaultSelected: LOW_RATE_GROUP_NAME,
@@ -361,7 +365,7 @@ const SERVICE_SPECS = [
 
 // 规则顺序：具体服务优先于通用平台（Google / Apple / Microsoft）和全球兜底，China 最后；AdBlock 不在此列，走 block 阶段。
 const RULE_ORDER = [
-  "1Password", "ChatGPT", "Gemini", "Claude", "Grok", "Perplexity", "Discord", "YouTube", "Github", "Paypal",
+  "1Password", "ChatGPT", "Gemini", "Claude", "Grok", "Perplexity", "T3Code", "Discord", "YouTube", "Github", "Paypal",
   "Telegram", "X", "Instagram", "Facebook", "Xiaohongsu", "DouYin", "Spotify", "Bilibili", "Disney", "Netflix",
   "TikTok", "Bahamut", "EPIC", "Steam", "Google", "Apple", "OneDrive", "Microsoft", "Game", "EMBY", "Cloudflare",
   WORLDWIDE_GROUP_NAME, CHINA_GROUP_NAME,
