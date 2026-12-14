@@ -35,7 +35,7 @@ const SETTINGS = {
   enableLowRateGroup: true,
   // 生成 AdBlock 组和广告域名规则；关闭后分组、规则集、规则一起不输出。
   enableAdBlock: true,
-  enableLoadBalance: true,
+  enableLoadBalance: false,
   loadBalanceStrategy: "sticky-sessions",
   testUrl: "https://www.gstatic.com/generate_204",
   // Auto、地区子组、低倍率子组共用；同一节点会被多个组探测，600 秒足够。
@@ -253,6 +253,7 @@ function isLowRateNode(name) {
 // Gemini：Google 列表含香港、澳门；中国大陆仅 Workspace 账号，俄罗斯未列。
 // Claude：Anthropic 列表未含中国大陆、香港、澳门、俄罗斯、缅甸。
 // Grok：xAI 未公布国家列表，官方口径为“X 可用的地区”并排除美国全面制裁地区；X 在中国大陆与俄罗斯被封锁，按此排除。
+// MuseAI：Meta Muse AI（muse.ai / meta.ai）未含中国大陆、香港、澳门、俄罗斯。
 // 键名必须与 SERVICE_SPECS 中 nodes: "ai" 的组名一致。
 // ---------------------------------------------------------------------------
 
@@ -261,6 +262,7 @@ const AI_UNSUPPORTED_REGIONS = {
   Gemini: ["CN", "RU"],
   Claude: ["CN", "HK", "MO", "RU", "MM"],
   Grok: ["CN", "RU"],
+  MuseAI: ["CN", "HK", "MO", "RU"],
 };
 
 function aiSupportedRegions(service) {
@@ -298,22 +300,21 @@ function aiSupportedRegions(service) {
 
 const AI_HEAD = ["REJECT"];
 const AI_COUNTRIES = ["TW", "JP", "SG", "US"];
-const DOMESTIC_ONLY = { direct: true, auto: false, countries: false, loadBalance: false, nodes: "all" };
 const GAME_STORE = { direct: true, auto: false, countries: false, loadBalance: false, lowRate: true, nodes: COUNTRY_GROUP_NAMES };
 
 const SERVICE_SPECS = [
   // 广告拦截：默认 REJECT，PASS 用于临时放行；不加入任何节点。规则排在所有服务规则之前。
   { name: AD_BLOCK_GROUP_NAME, head: ["REJECT", "REJECT-DROP", "PASS"], auto: false, countries: false, loadBalance: false, nodes: "none",
     enabledBy: "enableAdBlock", rules: { domain: { file: "adblockmihomolite", root: ROOTS.adblock, stage: "block" } } },
-  { name: "1Password", direct: true, rules: { list: "1password.list" } },
 
-  // AI 服务：ChatGPT / Gemini / Grok 默认 US，Claude 默认 REJECT；节点按各家官方支持范围过滤。
+  // AI 服务：ChatGPT / Gemini / Grok / MuseAI 默认 US，Claude 默认 REJECT；节点按各家官方支持范围过滤。
   { name: "ChatGPT", head: AI_HEAD, auto: false, countries: AI_COUNTRIES, nodes: "ai", locked: true, defaultSelected: "US", rules: { domain: "openai" } },
   { name: "Gemini", head: AI_HEAD, auto: false, countries: AI_COUNTRIES, nodes: "ai", locked: true, defaultSelected: "US", rules: { domain: "google-gemini" } },
   { name: "Claude", head: AI_HEAD, auto: false, countries: AI_COUNTRIES, nodes: "ai", locked: true, defaultSelected: "REJECT", rules: { domain: "anthropic" } },
   // xai 列表含 grok.com、grok.x.com、grokipedia.com、x.ai。
   { name: "Grok", head: AI_HEAD, auto: false, countries: AI_COUNTRIES, nodes: "ai", locked: true, defaultSelected: "US", rules: { domain: "xai" } },
-  { name: "Perplexity", nodes: "all", rules: { domain: "perplexity" } },
+  // Meta Muse AI：meta-ai 列表含 muse.ai、meta.ai、metaaivm.com、metaaiusercontent.com、llama.com 等。
+  { name: "MuseAI", head: AI_HEAD, auto: false, countries: AI_COUNTRIES, nodes: "ai", locked: true, defaultSelected: "US", rules: { domain: "meta-ai" } },
   // T3 Code：独立管理 T3 Code / T3 Connect / 登录 / 推送与遥测域名，默认走代理放行，可随时切 DIRECT 或 REJECT。
   { name: "T3Code", direct: true, head: ["REJECT"], defaultSelected: AUTO_GROUP_NAME,
     rules: { list: { file: "T3Code.list", root: ROOTS.micatRule } } },
@@ -334,27 +335,17 @@ const SERVICE_SPECS = [
   { name: "OneDrive", direct: true, lowRate: true, defaultSelected: LOW_RATE_GROUP_NAME, rules: { domain: "onedrive" } },
   { name: "Microsoft", direct: true, defaultSelected: "JP", rules: { domain: "microsoft", ip: ["microsoft", ROOTS.bettIp] } },
   { name: "X", lowRate: true, defaultSelected: "US", rules: { domain: "twitter", ip: "twitter" } },
-  { name: "Instagram", lowRate: true, defaultSelected: "US", rules: { domain: "instagram" } },
-  { name: "Facebook", defaultSelected: "US", rules: { domain: "facebook", ip: "facebook" } },
-  // 国内平台：只有 DIRECT 和全部节点。
-  Object.assign({ name: "Xiaohongsu", rules: { domain: "xiaohongshu" } }, DOMESTIC_ONLY),
-  Object.assign({ name: "DouYin", rules: { domain: "douyin" } }, DOMESTIC_ONLY),
+  // Meta 生态（Instagram / Facebook / Threads / WhatsApp 等）；MuseAI 规则在其之前独立分流。
+  { name: "Meta", lowRate: true, defaultSelected: "US", rules: { domain: "meta", ip: "facebook" } },
   { name: "Spotify", rules: { domain: "spotify", ip: ["spotify", ROOTS.bettIp] } },
-  { name: "Netflix", nodes: "all", rules: { domain: "netflix", ip: "netflix" } },
-  { name: "Disney", nodes: "all", rules: { domain: "disney", extra: ["DOMAIN-SUFFIX,disney.my.sentry.io"] } },
   { name: "TikTok", head: ["REJECT"], auto: false, countries: ["JP", "HK", "TW", "SG", "US"], nodes: "all", lowRate: true, defaultSelected: ["REJECT", "JP"],
     rules: { domain: "tiktok", ip: ["tiktok", ROOTS.bettIp] } },
-  // 巴哈姆特动画疯：台湾主站授权最全，另有授权范围较窄的港澳版；没有对应节点时退回 Auto 而不是 REJECT。
-  { name: "Bahamut", auto: false, countries: ["TW", "HK"], nodes: ["TW", "HK", "MO"], locked: true, emptyFallback: AUTO_GROUP_NAME,
-    rules: { domain: "bahamut" } },
   // 哔哩哔哩：港澳台限定内容对应 HK / MO / TW；规则集含 bilibili.tv、biliintl.com，Bstation 授权区为印尼、马来西亚、
   // 新加坡、越南、泰国，菲律宾亦有发行。
   { name: "Bilibili", direct: true, auto: false, countries: ["HK", "TW", "SG"], nodes: ["HK", "MO", "TW", "SG", "MY", "TH", "VN", "ID", "PH"],
     locked: true, rules: { domain: "bilibili" } },
-  // 游戏商店：只有 DIRECT、低倍率和五地节点；游戏专线由 Game 组承载。
-  Object.assign({ name: "Steam", rules: { domain: "steam", ip: ["steam", ROOTS.bettIp] } }, GAME_STORE),
-  Object.assign({ name: "EPIC", rules: { domain: "epicgames" } }, GAME_STORE),
-  { name: "Game", direct: true, gameNodes: true, rules: { domain: "category-games-!cn" } },
+  // 游戏商店（Steam / EPIC）：只有 DIRECT、低倍率和五地节点。
+  Object.assign({ name: "GameStore", rules: { domain: "steam", more: [{ kind: "domain", key: "Epic", file: "epicgames" }], ip: ["steam", ROOTS.bettIp] } }, GAME_STORE),
   { name: WORLDWIDE_GROUP_NAME, rules: { domain: "geolocation-!cn", list: "Global.list", extra: ["DOMAIN-SUFFIX,sub.texon.io"] } },
   // MATCH 兜底组，没有自己的规则。
   { name: OTHER_GROUP_NAME, direct: true, nodes: "all", defaultSelected: "HK" },
@@ -365,9 +356,9 @@ const SERVICE_SPECS = [
 
 // 规则顺序：具体服务优先于通用平台（Google / Apple / Microsoft）和全球兜底，China 最后；AdBlock 不在此列，走 block 阶段。
 const RULE_ORDER = [
-  "1Password", "ChatGPT", "Gemini", "Claude", "Grok", "Perplexity", "T3Code", "Discord", "YouTube", "Github", "Paypal",
-  "Telegram", "X", "Instagram", "Facebook", "Xiaohongsu", "DouYin", "Spotify", "Bilibili", "Disney", "Netflix",
-  "TikTok", "Bahamut", "EPIC", "Steam", "Google", "Apple", "OneDrive", "Microsoft", "Game", "EMBY", "Cloudflare",
+  "ChatGPT", "Gemini", "Claude", "Grok", "MuseAI", "T3Code", "Discord", "YouTube", "Github", "Paypal",
+  "Telegram", "X", "Meta", "Spotify", "Bilibili",
+  "TikTok", "GameStore", "Google", "Apple", "OneDrive", "Microsoft", "EMBY", "Cloudflare",
   WORLDWIDE_GROUP_NAME, CHINA_GROUP_NAME,
 ];
 const RULE_STAGES = ["prefix", "block", "extra", "domain", "ip"];
