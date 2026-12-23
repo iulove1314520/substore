@@ -294,13 +294,37 @@ function aiSupportedRegions(service) {
 //   ip:     同上                                                 IP MRS，默认 MetaCubeX geoip，规则带 no-resolve
 //   list:   "file" | {file, root, key, stage}                    个人/外部 classical 文本，默认 ROOTS.personal
 //   more:   [{kind, file, root, key, stage}]                     额外来源，key 必填
-//   extra:  ["DOMAIN-SUFFIX,xxx", ...]                            不带出口的零散规则，出口为本组
+//   extra:   ["DOMAIN-SUFFIX,xxx", ...]                           不带出口的零散规则，出口为本组
+//   extraIp: ["1.2.3.0/24", ...]                                  零散 IP CIDR，进入 ip 阶段并自动附带 no-resolve
 //   stage 取值 prefix / block / extra / domain / ip，决定规则位置，默认按类型：domain、list → domain，ip → ip。
 // ---------------------------------------------------------------------------
 
 const AI_HEAD = ["REJECT"];
 const AI_COUNTRIES = ["TW", "JP", "SG", "US"];
 const GAME_STORE = { direct: true, auto: false, countries: false, loadBalance: false, lowRate: true, nodes: COUNTRY_GROUP_NAMES };
+
+// Claude 补充规则（anthropic.mrs 已收录核心官方域名，此处补全专用与第三方配套域名及 IP 段，不含通用验证/KYC）。
+const CLAUDE_EXTRA_DOMAINS = [
+  "DOMAIN,anthropic.auth0.com",
+  "DOMAIN,anthropic-com.ghost.io",
+  "DOMAIN,anthropic.com.cdn.cloudflare.net",
+  "DOMAIN-SUFFIX,intercom.io",
+  "DOMAIN-SUFFIX,intercomcdn.com",
+  "DOMAIN-SUFFIX,intercomassets.com",
+  "DOMAIN-SUFFIX,intercom-messenger.com",
+  "DOMAIN-SUFFIX,siftscience.com",
+  "DOMAIN,us5.datadoghq.com",
+  "DOMAIN,browser-intake-us5-datadoghq.com",
+  "DOMAIN,r.stripe.com",
+  "DOMAIN,us.sentry.io",
+  "DOMAIN,fcmtoken.googleapis.com",
+];
+const CLAUDE_EXTRA_IPS = [
+  "34.8.0.0/16",
+  "160.79.104.0/21",
+  "153.61.208.0/20",
+  "153.61.224.0/22",
+];
 
 const SERVICE_SPECS = [
   // 广告拦截：默认 REJECT，PASS 用于临时放行；不加入任何节点。规则排在所有服务规则之前。
@@ -310,7 +334,8 @@ const SERVICE_SPECS = [
   // AI 服务：ChatGPT / Gemini / Grok / MuseAI 默认 US，Claude 默认 REJECT；节点按各家官方支持范围过滤。
   { name: "ChatGPT", head: AI_HEAD, auto: false, countries: AI_COUNTRIES, nodes: "ai", locked: true, defaultSelected: "US", rules: { domain: "openai" } },
   { name: "Gemini", head: AI_HEAD, auto: false, countries: AI_COUNTRIES, nodes: "ai", locked: true, defaultSelected: "US", rules: { domain: "google-gemini" } },
-  { name: "Claude", head: AI_HEAD, auto: false, countries: AI_COUNTRIES, nodes: "ai", locked: true, defaultSelected: "REJECT", rules: { domain: "anthropic" } },
+  { name: "Claude", head: AI_HEAD, auto: false, countries: AI_COUNTRIES, nodes: "ai", locked: true, defaultSelected: "REJECT",
+    rules: { domain: "anthropic", extra: CLAUDE_EXTRA_DOMAINS, extraIp: CLAUDE_EXTRA_IPS } },
   // xai 列表含 grok.com、grok.x.com、grokipedia.com、x.ai。
   { name: "Grok", head: AI_HEAD, auto: false, countries: AI_COUNTRIES, nodes: "ai", locked: true, defaultSelected: "US", rules: { domain: "xai" } },
   // Meta Muse AI：meta-ai 列表含 muse.ai、meta.ai、metaaivm.com、metaaiusercontent.com、llama.com 等。
@@ -859,6 +884,9 @@ function buildRules(specs) {
     for (const body of (spec.rules && spec.rules.extra) || []) staged.extra.push(body + "," + spec.name);
     for (const source of collectRuleSources(spec)) {
       staged[source.stage].push(ruleSetRule(source.provider, spec.name, source.behavior === "ipcidr"));
+    }
+    for (const cidr of (spec.rules && spec.rules.extraIp) || []) {
+      staged.ip.push((cidr.includes(":") ? "IP-CIDR6" : "IP-CIDR") + "," + cidr + "," + spec.name + ",no-resolve");
     }
   }
 
